@@ -1,0 +1,14 @@
+[Unit]
+Description=Dynamic domain firewall allowlist with pinned dnsmasq answers
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/domain-allowlist
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target

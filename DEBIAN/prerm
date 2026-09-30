@@ -1,0 +1,51 @@
+#!/bin/sh
+set -e
+
+if [ "$1" = "remove" ] || [ "$1" = "deconfigure" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl stop domain-allowlist.service >/dev/null 2>&1 || true
+        systemctl disable domain-allowlist.service >/dev/null 2>&1 || true
+    fi
+
+    if command -v iptables >/dev/null 2>&1 && [ -r /etc/domain-allowlist.conf ]; then
+        # shellcheck disable=SC1091
+        . /etc/domain-allowlist.conf
+
+        IPTABLES="$(command -v iptables)"
+
+        # Remove only the hook/reject rules owned by this package.
+        while "$IPTABLES" -C "$PARENT_CHAIN" \
+            -i "$LAN_IF" -s "$LAN_NET" \
+            -m comment --comment "domain-allowlist" \
+            -j "$DOMAIN_CHAIN" >/dev/null 2>&1; do
+            "$IPTABLES" -D "$PARENT_CHAIN" \
+                -i "$LAN_IF" -s "$LAN_NET" \
+                -m comment --comment "domain-allowlist" \
+                -j "$DOMAIN_CHAIN" || break
+        done
+
+        while "$IPTABLES" -C "$PARENT_CHAIN" \
+            -i "$LAN_IF" -s "$LAN_NET" \
+            -m comment --comment "domain-allowlist" \
+            -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1; do
+            "$IPTABLES" -D "$PARENT_CHAIN" \
+                -i "$LAN_IF" -s "$LAN_NET" \
+                -m comment --comment "domain-allowlist" \
+                -j REJECT --reject-with icmp-port-unreachable || break
+        done
+
+        if "$IPTABLES" -nL "$DOMAIN_CHAIN" >/dev/null 2>&1; then
+            "$IPTABLES" -F "$DOMAIN_CHAIN" || true
+            "$IPTABLES" -X "$DOMAIN_CHAIN" || true
+        fi
+
+        # Restore NetworkManager's broad LAN forwarding behaviour if this exact
+        # rule is not already present.
+        if "$IPTABLES" -nL "$PARENT_CHAIN" >/dev/null 2>&1; then
+            "$IPTABLES" -C "$PARENT_CHAIN" -i "$LAN_IF" -s "$LAN_NET" -j ACCEPT >/dev/null 2>&1 || \
+                "$IPTABLES" -I "$PARENT_CHAIN" 2 -i "$LAN_IF" -s "$LAN_NET" -j ACCEPT || true
+        fi
+    fi
+fi
+
+exit 0

@@ -1,0 +1,25 @@
+#!/bin/sh
+set -e
+
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/domain-allowlist.conf || true
+fi
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload || true
+    systemctl enable domain-allowlist.service >/dev/null 2>&1 || true
+fi
+
+cat <<'MSG'
+domain-allowlist installed.
+
+The service has been enabled for boot. Because NetworkManager's shared dnsmasq
+must read /etc/NetworkManager/dnsmasq-shared.d/90-domain-allowlist.conf when it
+starts, reboot the device (or restart the shared br0 connection) after the first
+installation, then verify with:
+
+  systemctl status domain-allowlist
+  journalctl -u domain-allowlist -f
+MSG
+
+exit 0

@@ -1,0 +1,474 @@
+#!/bin/bash
+
+set -u
+
+CONFIG_FILE="/etc/domain-allowlist.conf"
+STATE_DIR="/run/domain-allowlist"
+SNAPSHOT_FILE="$STATE_DIR/snapshot.hosts"
+LAST_REFRESH_FILE="$STATE_DIR/last_refresh_uptime"
+DNS_HOSTS_FILE="/run/dnsmasq/domain-allowlist.hosts"
+COMMENT="domain-allowlist"
+IP_COMMENT="domain-allowlist-ip"
+
+[ -r "$CONFIG_FILE" ] || {
+    echo "domain-allowlist: missing $CONFIG_FILE" >&2
+    exit 1
+}
+
+# shellcheck disable=SC1090
+. "$CONFIG_FILE"
+
+: "${WAN_IF:?WAN_IF is required}"
+: "${LAN_IF:?LAN_IF is required}"
+: "${LAN_NET:?LAN_NET is required}"
+: "${PARENT_CHAIN:?PARENT_CHAIN is required}"
+: "${DOMAIN_CHAIN:?DOMAIN_CHAIN is required}"
+: "${CHECK_INTERVAL:=10}"
+: "${SNAPSHOT_INTERVAL:=86400}"
+: "${REFRESH_RETRY_INTERVAL:=60}"
+: "${FIREWALL_GRACE_PERIOD:=300}"
+: "${UPSTREAM_DNS:=}"
+: "${DOMAINS:?DOMAINS is required}"
+
+IPTABLES="$(command -v iptables || true)"
+IP="$(command -v ip || true)"
+DIG="$(command -v dig || true)"
+NMCLI="$(command -v nmcli || true)"
+PGREP="$(command -v pgrep || true)"
+
+log() {
+    # Keep stdout available for functions that return data through command
+    # substitution (for example, build_snapshot returns its temporary path).
+    # systemd sends stderr to the journal as well, so service logs remain visible.
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2
+}
+
+fatal() {
+    log "ERROR: $*"
+    exit 1
+}
+
+[ -n "$IPTABLES" ] || fatal "iptables not found"
+[ -n "$IP" ] || fatal "ip not found"
+[ -n "$DIG" ] || fatal "dig not found (install dnsutils)"
+
+mkdir -p "$STATE_DIR" /run/dnsmasq
+chmod 0755 "$STATE_DIR" /run/dnsmasq
+
+uptime_seconds() {
+    awk '{print int($1)}' /proc/uptime
+}
+
+valid_ipv4() {
+    awk -F. '
+        NF != 4 { exit 1 }
+        {
+            for (i = 1; i <= 4; i++) {
+                if ($i !~ /^[0-9]+$/ || $i < 0 || $i > 255) exit 1
+            }
+        }
+        END { exit 0 }
+    ' <<<"$1"
+}
+
+get_upstream_dns_servers() {
+    local server
+
+    if [ -n "$UPSTREAM_DNS" ]; then
+        for server in $UPSTREAM_DNS; do
+            printf '%s\n' "$server"
+        done
+        return
+    fi
+
+    if [ -n "$NMCLI" ]; then
+        "$NMCLI" -g IP4.DNS device show "$WAN_IF" 2>/dev/null \
+            | tr ',' '\n' \
+            | sed '/^[[:space:]]*$/d'
+    fi
+
+    if [ -r /run/NetworkManager/no-stub-resolv.conf ]; then
+        awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2}' \
+            /run/NetworkManager/no-stub-resolv.conf
+    fi
+
+    if [ -r /etc/resolv.conf ]; then
+        awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2}' /etc/resolv.conf
+    fi
+}
+
+select_upstream_dns() {
+    local server first_domain answer
+
+    first_domain="$(printf '%s\n' "$DOMAINS" | awk 'NF {print $1; exit}')"
+    [ -n "$first_domain" ] || return 1
+
+    while read -r server; do
+        [ -n "$server" ] || continue
+
+        # Avoid dnsmasq's local listener; refreshes must bypass our pinned answers.
+        case "$server" in
+            127.*|0.0.0.0|::1) continue ;;
+        esac
+
+        answer="$($DIG @"$server" "$first_domain" A +short +time=3 +tries=1 2>/dev/null \
+            | awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print; exit}')"
+
+        if [ -n "$answer" ]; then
+            printf '%s\n' "$server"
+            return 0
+        fi
+    done < <(get_upstream_dns_servers | awk '!seen[$0]++')
+
+    return 1
+}
+
+wan_ready() {
+    local dns
+
+    "$IP" link show "$WAN_IF" >/dev/null 2>&1 || return 1
+    "$IP" -4 addr show dev "$WAN_IF" 2>/dev/null | grep -q '[[:space:]]inet[[:space:]]' || return 1
+
+    # There should be some IPv4 route using the WAN interface.
+    "$IP" -4 route show dev "$WAN_IF" 2>/dev/null | grep -q . || return 1
+
+    dns="$(select_upstream_dns)" || return 1
+    [ -n "$dns" ] || return 1
+
+    return 0
+}
+
+resolve_domain_via() {
+    local dns="$1"
+    local domain="$2"
+
+    "$DIG" @"$dns" "$domain" A +short +time=5 +tries=2 2>/dev/null \
+        | awk '/^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {print}' \
+        | sort -u
+}
+
+build_snapshot() {
+    local dns domain ips tmp
+
+    dns="$(select_upstream_dns)" || {
+        log "No usable upstream DNS server found on $WAN_IF"
+        return 1
+    }
+
+    tmp="$(mktemp "$STATE_DIR/snapshot.XXXXXX")" || return 1
+    : > "$tmp"
+
+    log "Using upstream DNS server $dns"
+
+    while read -r domain; do
+        [ -n "$domain" ] || continue
+        case "$domain" in \#*) continue ;; esac
+
+        log "Resolving $domain"
+        ips="$(resolve_domain_via "$dns" "$domain")"
+
+        if [ -z "$ips" ]; then
+            log "Refresh aborted: no IPv4 address returned for $domain"
+            rm -f "$tmp"
+            return 1
+        fi
+
+        while read -r ipaddr; do
+            [ -n "$ipaddr" ] || continue
+            if valid_ipv4 "$ipaddr"; then
+                printf '%s %s\n' "$ipaddr" "$domain" >> "$tmp"
+            fi
+        done <<< "$ips"
+    done <<< "$DOMAINS"
+
+    sort -u "$tmp" -o "$tmp"
+
+    if [ ! -s "$tmp" ]; then
+        log "Refresh aborted: snapshot is empty"
+        rm -f "$tmp"
+        return 1
+    fi
+
+    printf '%s\n' "$tmp"
+}
+
+ensure_domain_chain() {
+    "$IPTABLES" -nL "$DOMAIN_CHAIN" >/dev/null 2>&1 || "$IPTABLES" -N "$DOMAIN_CHAIN"
+}
+
+remove_legacy_broad_accept() {
+    # NetworkManager shared mode can create a broad LAN allow rule. Remove only
+    # the exact rule that would bypass our destination allowlist.
+    while "$IPTABLES" -C "$PARENT_CHAIN" -i "$LAN_IF" -s "$LAN_NET" -j ACCEPT >/dev/null 2>&1; do
+        "$IPTABLES" -D "$PARENT_CHAIN" -i "$LAN_IF" -s "$LAN_NET" -j ACCEPT || break
+    done
+}
+
+ensure_firewall_layout() {
+    "$IPTABLES" -nL "$PARENT_CHAIN" >/dev/null 2>&1 || return 1
+    ensure_domain_chain || return 1
+
+    remove_legacy_broad_accept
+
+    if ! "$IPTABLES" -C "$PARENT_CHAIN" \
+            -i "$LAN_IF" -s "$LAN_NET" \
+            -m comment --comment "$COMMENT" \
+            -j "$DOMAIN_CHAIN" >/dev/null 2>&1; then
+        "$IPTABLES" -I "$PARENT_CHAIN" 2 \
+            -i "$LAN_IF" -s "$LAN_NET" \
+            -m comment --comment "$COMMENT" \
+            -j "$DOMAIN_CHAIN"
+    fi
+
+    # NetworkManager usually already has a generic reject for traffic entering
+    # from the shared bridge. Add our own only when such a reject is absent.
+    if ! "$IPTABLES" -C "$PARENT_CHAIN" \
+            -i "$LAN_IF" \
+            -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1; then
+        if ! "$IPTABLES" -C "$PARENT_CHAIN" \
+                -i "$LAN_IF" -s "$LAN_NET" \
+                -m comment --comment "$COMMENT" \
+                -j REJECT --reject-with icmp-port-unreachable >/dev/null 2>&1; then
+            "$IPTABLES" -A "$PARENT_CHAIN" \
+                -i "$LAN_IF" -s "$LAN_NET" \
+                -m comment --comment "$COMMENT" \
+                -j REJECT --reject-with icmp-port-unreachable
+        fi
+    fi
+
+    return 0
+}
+
+rebuild_domain_chain_from_snapshot() {
+    local snapshot="$1" ipaddr
+
+    [ -s "$snapshot" ] || return 1
+    ensure_domain_chain || return 1
+
+    "$IPTABLES" -F "$DOMAIN_CHAIN"
+
+    awk '{print $1}' "$snapshot" | sort -u | while read -r ipaddr; do
+        [ -n "$ipaddr" ] || continue
+        "$IPTABLES" -A "$DOMAIN_CHAIN" \
+            -d "$ipaddr" \
+            -m comment --comment "$IP_COMMENT" \
+            -j ACCEPT
+    done
+
+    "$IPTABLES" -A "$DOMAIN_CHAIN" -j RETURN
+}
+
+add_new_ips_before_dns_publish() {
+    local snapshot="$1" ipaddr
+
+    [ -s "$snapshot" ] || return 1
+    ensure_domain_chain || return 1
+
+    # Make sure there is a RETURN at the end. If the chain is empty, add one.
+    if ! "$IPTABLES" -S "$DOMAIN_CHAIN" 2>/dev/null | grep -q -- '-j RETURN$'; then
+        "$IPTABLES" -A "$DOMAIN_CHAIN" -j RETURN
+    fi
+
+    awk '{print $1}' "$snapshot" | sort -u | while read -r ipaddr; do
+        [ -n "$ipaddr" ] || continue
+
+        if ! "$IPTABLES" -C "$DOMAIN_CHAIN" \
+                -d "$ipaddr" \
+                -m comment --comment "$IP_COMMENT" \
+                -j ACCEPT >/dev/null 2>&1; then
+            # Insert before the catch-all RETURN by placing new allows at top.
+            "$IPTABLES" -I "$DOMAIN_CHAIN" 1 \
+                -d "$ipaddr" \
+                -m comment --comment "$IP_COMMENT" \
+                -j ACCEPT
+        fi
+    done
+}
+
+reload_shared_dnsmasq() {
+    local pidfile pid
+
+    for pidfile in \
+        "/run/nm-dnsmasq-${LAN_IF}.pid" \
+        "/run/NetworkManager/nm-dnsmasq-${LAN_IF}.pid" \
+        "/run/NetworkManager/dnsmasq-${LAN_IF}.pid"; do
+        if [ -r "$pidfile" ]; then
+            pid="$(cat "$pidfile" 2>/dev/null || true)"
+            if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill -HUP "$pid"
+                log "Reloaded dnsmasq using $pidfile"
+                return 0
+            fi
+        fi
+    done
+
+    if [ -n "$PGREP" ]; then
+        pid="$($PGREP -f "[d]nsmasq.*${LAN_IF}" 2>/dev/null | head -n1 || true)"
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            kill -HUP "$pid"
+            log "Reloaded dnsmasq process $pid"
+            return 0
+        fi
+    fi
+
+    log "WARNING: shared dnsmasq for $LAN_IF was not found; the hosts file is ready and will be read on its next start"
+    return 1
+}
+
+publish_dns_snapshot() {
+    local snapshot="$1" tmp
+
+    [ -s "$snapshot" ] || return 1
+
+    tmp="${DNS_HOSTS_FILE}.tmp.$$"
+    cp "$snapshot" "$tmp" || return 1
+    chmod 0644 "$tmp"
+    mv -f "$tmp" "$DNS_HOSTS_FILE"
+
+    reload_shared_dnsmasq || true
+}
+
+commit_snapshot() {
+    local new_snapshot="$1" now
+
+    mv -f "$new_snapshot" "$SNAPSHOT_FILE"
+    now="$(uptime_seconds)"
+    printf '%s\n' "$now" > "$LAST_REFRESH_FILE"
+}
+
+initial_apply() {
+    [ -s "$SNAPSHOT_FILE" ] || return 1
+
+    ensure_firewall_layout || return 1
+    rebuild_domain_chain_from_snapshot "$SNAPSHOT_FILE" || return 1
+    publish_dns_snapshot "$SNAPSHOT_FILE" || return 1
+
+    log "Applied existing snapshot for this boot"
+}
+
+refresh_snapshot() {
+    local new_snapshot
+
+    ensure_firewall_layout || return 1
+
+    new_snapshot="$(build_snapshot)" || return 1
+
+    # 1) Allow every new IP before any client can receive it from DNS.
+    if ! add_new_ips_before_dns_publish "$new_snapshot"; then
+        rm -f "$new_snapshot"
+        return 1
+    fi
+
+    # 2) Publish exactly the same mapping to dnsmasq.
+    if ! publish_dns_snapshot "$new_snapshot"; then
+        # publish_dns_snapshot normally succeeds even when dnsmasq is not
+        # currently running; keep going because the runtime file is ready.
+        :
+    fi
+
+    # 3) Keep old addresses allowed for a grace period.
+    if [ "$FIREWALL_GRACE_PERIOD" -gt 0 ] 2>/dev/null; then
+        log "Keeping old firewall addresses for ${FIREWALL_GRACE_PERIOD}s grace period"
+        sleep "$FIREWALL_GRACE_PERIOD"
+    fi
+
+    # 4) Now make firewall exactly match the new DNS snapshot.
+    if ! rebuild_domain_chain_from_snapshot "$new_snapshot"; then
+        rm -f "$new_snapshot"
+        return 1
+    fi
+
+    commit_snapshot "$new_snapshot"
+    log "Snapshot refreshed successfully"
+    return 0
+}
+
+snapshot_due() {
+    local now last
+
+    [ -s "$SNAPSHOT_FILE" ] || return 0
+    [ -r "$LAST_REFRESH_FILE" ] || return 0
+
+    now="$(uptime_seconds)"
+    last="$(cat "$LAST_REFRESH_FILE" 2>/dev/null || echo 0)"
+
+    case "$last" in
+        ''|*[!0-9]*) return 0 ;;
+    esac
+
+    if [ "$now" -lt "$last" ]; then
+        return 0
+    fi
+
+    [ $((now - last)) -ge "$SNAPSHOT_INTERVAL" ]
+}
+
+cleanup_on_exit() {
+    # Do not tear down firewall state on service restart/crash. The next service
+    # instance can reuse the same /run snapshot. Package removal is handled by
+    # the maintainer scripts.
+    :
+}
+
+trap cleanup_on_exit EXIT
+
+log "domain-allowlist service started"
+
+# Wait for NetworkManager to create its shared firewall chain and for WAN DNS.
+while true; do
+    if ! ensure_firewall_layout; then
+        log "Waiting for NetworkManager firewall chain $PARENT_CHAIN"
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    if ! wan_ready; then
+        log "Waiting for $WAN_IF and upstream DNS"
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    break
+done
+
+# On a service restart in the same boot, reuse the existing snapshot. On a new
+# boot /run is empty, so a fresh snapshot is created.
+if [ -s "$SNAPSHOT_FILE" ]; then
+    initial_apply || fatal "could not apply existing snapshot"
+else
+    until refresh_snapshot; do
+        log "Initial snapshot failed; retrying in ${REFRESH_RETRY_INTERVAL}s"
+        sleep "$REFRESH_RETRY_INTERVAL"
+    done
+fi
+
+while true; do
+    # NetworkManager can recreate nm-sh-fw-br0 on reconnect. Re-attach our hook.
+    if ! ensure_firewall_layout; then
+        log "Waiting for NetworkManager firewall chain $PARENT_CHAIN"
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    # If the custom chain was flushed/recreated, restore it from the snapshot.
+    if [ -s "$SNAPSHOT_FILE" ] && ! "$IPTABLES" -S "$DOMAIN_CHAIN" 2>/dev/null | grep -q -- '-j ACCEPT'; then
+        log "Restoring firewall entries from current snapshot"
+        rebuild_domain_chain_from_snapshot "$SNAPSHOT_FILE" || true
+    fi
+
+    if snapshot_due; then
+        if wan_ready; then
+            if ! refresh_snapshot; then
+                log "Scheduled refresh failed; keeping old snapshot and retrying in ${REFRESH_RETRY_INTERVAL}s"
+                sleep "$REFRESH_RETRY_INTERVAL"
+                continue
+            fi
+        else
+            log "Scheduled refresh is due but WAN/DNS is unavailable; keeping old snapshot"
+            sleep "$REFRESH_RETRY_INTERVAL"
+            continue
+        fi
+    fi
+
+    sleep "$CHECK_INTERVAL"
+done

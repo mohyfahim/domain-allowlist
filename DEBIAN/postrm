@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+rm -f /run/dnsmasq/domain-allowlist.hosts
+rm -rf /run/domain-allowlist
+
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
+exit 0

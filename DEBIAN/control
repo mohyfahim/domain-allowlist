@@ -1,0 +1,13 @@
+Package: domain-allowlist
+Version: 1.2.0
+Section: net
+Priority: optional
+Architecture: all
+Depends: iptables, iproute2, dnsutils, network-manager, procps
+Recommends: curl
+Maintainer: Local System Administrator <root@localhost>
+Description: Dynamic DNS-pinned domain allowlist for NetworkManager shared networks
+ Resolves configured domains through the WAN DNS server, applies the resulting
+ IPv4 addresses to an iptables allowlist, and publishes the same address mapping
+ to NetworkManager's shared dnsmasq instance. A fresh snapshot is created at boot
+ and every 24 hours while the system stays up.

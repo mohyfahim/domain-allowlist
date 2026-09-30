@@ -1,0 +1,2 @@
+/etc/domain-allowlist.conf
+/etc/NetworkManager/dnsmasq-shared.d/90-domain-allowlist.conf
