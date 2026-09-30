@@ -37,8 +37,8 @@ NMCLI="$(command -v nmcli || true)"
 PGREP="$(command -v pgrep || true)"
 
 log() {
-    # Keep stdout available for functions that return data through command
-    # substitution (for example, build_snapshot returns its temporary path).
+    # Keep stdout available for helpers that return data through command
+    # substitution (for example, select_upstream_dns returns a DNS address).
     # systemd sends stderr to the journal as well, so service logs remain visible.
     printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2
 }
@@ -148,14 +148,14 @@ resolve_domain_via() {
 }
 
 build_snapshot() {
-    local dns domain ips tmp
+    local tmp="$1"
+    local dns domain ips
 
     dns="$(select_upstream_dns)" || {
         log "No usable upstream DNS server found on $WAN_IF"
         return 1
     }
 
-    tmp="$(mktemp "$STATE_DIR/snapshot.XXXXXX")" || return 1
     : > "$tmp"
 
     log "Using upstream DNS server $dns"
@@ -169,7 +169,6 @@ build_snapshot() {
 
         if [ -z "$ips" ]; then
             log "Refresh aborted: no IPv4 address returned for $domain"
-            rm -f "$tmp"
             return 1
         fi
 
@@ -185,11 +184,8 @@ build_snapshot() {
 
     if [ ! -s "$tmp" ]; then
         log "Refresh aborted: snapshot is empty"
-        rm -f "$tmp"
         return 1
     fi
-
-    printf '%s\n' "$tmp"
 }
 
 ensure_domain_chain() {
@@ -351,7 +347,11 @@ refresh_snapshot() {
 
     ensure_firewall_layout || return 1
 
-    new_snapshot="$(build_snapshot)" || return 1
+    new_snapshot="$(mktemp "$STATE_DIR/snapshot.XXXXXX")" || return 1
+    if ! build_snapshot "$new_snapshot"; then
+        rm -f "$new_snapshot"
+        return 1
+    fi
 
     # 1) Allow every new IP before any client can receive it from DNS.
     if ! add_new_ips_before_dns_publish "$new_snapshot"; then

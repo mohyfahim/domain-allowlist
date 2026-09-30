@@ -13,7 +13,7 @@ working snapshot.
 ## Build
 
 ```sh
-dpkg-deb --root-owner-group --build domain-allowlist-1.2.0 domain-allowlist_1.2.0_all.deb
+dpkg-deb --root-owner-group --build domain-allowlist domain-allowlist_1.2.0_all.deb
 ```
 
 ## Install
@@ -44,9 +44,9 @@ NetworkManager shared `br0` connection or reboot so dnsmasq reads the config.
 ## Diagnostics
 
 ```sh
-systemctl status domain-allowlist
-journalctl -u domain-allowlist -f
-iptables -L DOMAIN_ALLOW -n -v --line-numbers
-iptables -L nm-sh-fw-br0 -n -v --line-numbers
+sudo systemctl status domain-allowlist
+sudo journalctl -u domain-allowlist -f
+sudo iptables -L DOMAIN_ALLOW -n -v --line-numbers
+sudo iptables -L nm-sh-fw-br0 -n -v --line-numbers
 cat /run/dnsmasq/domain-allowlist.hosts
 ```
