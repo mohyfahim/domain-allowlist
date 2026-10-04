@@ -1,0 +1,15 @@
+#!/bin/sh
+IF="$1"
+ACTION="$2"
+
+# only run for br0 up
+if [ "$IF" = "br0" ] && [ "$ACTION" = "up" ]; then
+	# Rate Limit on kernel
+
+	/sbin/iptables -A INPUT -p tcp --syn --dport 443 -m connlimit --connlimit-above 200 --connlimit-mask 32 -j REJECT --reject-with tcp-reset
+	/sbin/iptables -A INPUT -p tcp --syn --dport 80 -m connlimit --connlimit-above 200 --connlimit-mask 32 -j REJECT --reject-with tcp-reset
+
+	# Rate-Limit New Connection Attempts
+	/sbin/iptables -A INPUT -p tcp --dport 443 -m conntrack --ctstate NEW -m recent --set --name SSL_CONN
+	/sbin/iptables -A INPUT -p tcp --dport 443 -m conntrack --ctstate NEW -m recent --update --seconds 2 --hitcount 200 --name SSL_CONN -j DROP
+fi

@@ -1,2 +1,3 @@
 /etc/domain-allowlist.conf
 /etc/NetworkManager/dnsmasq-shared.d/90-domain-allowlist.conf
+/etc/NetworkManager/dispatcher.d/99-nm-fw-whitelist

@@ -1,13 +1,15 @@
 #!/bin/sh
 set -e
 
+chmod +x /etc/NetworkManager/dispatcher.d/99-nm-fw-whitelist
+
 if command -v systemd-tmpfiles >/dev/null 2>&1; then
-    systemd-tmpfiles --create /usr/lib/tmpfiles.d/domain-allowlist.conf || true
+	systemd-tmpfiles --create /usr/lib/tmpfiles.d/domain-allowlist.conf || true
 fi
 
 if command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || true
-    systemctl enable domain-allowlist.service >/dev/null 2>&1 || true
+	systemctl daemon-reload || true
+	systemctl enable domain-allowlist.service >/dev/null 2>&1 || true
 fi
 
 cat <<'MSG'
