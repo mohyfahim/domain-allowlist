@@ -1,0 +1,25 @@
+set wwan_daily_quota {
+    type ipv4_addr;
+    flags dynamic, timeout;
+    timeout 12h;
+    gc-interval 1m;
+    size 1024;
+}
+
+chain user_wwan_quota {
+    type filter hook forward priority 10; policy accept;
+
+    # Exclude Podbox server
+    iifname "br-lan" oifname "wwan0" ip saddr 192.168.2.127 return
+    iifname "wwan0" oifname "br-lan" ip daddr 192.168.2.127 return
+
+    # Upload
+    iifname "br-lan" oifname "wwan0" ip daddr @authorized_urls add @wwan_daily_quota { ip saddr quota until 2000000 bytes } return
+
+    # Download
+    iifname "wwan0" oifname "br-lan" ip saddr @authorized_urls add @wwan_daily_quota { ip daddr quota until 2000000 bytes } return
+
+    # Block exhausted quotas and non-whitelisted traffic
+    iifname "br-lan" oifname "wwan0" counter drop
+    iifname "wwan0" oifname "br-lan" counter drop
+}
